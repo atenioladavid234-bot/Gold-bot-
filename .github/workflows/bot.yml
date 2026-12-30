@@ -1,20 +1,157 @@
-name: Gold Bot
+import requests, time
+from datetime import datetime
+import pytz
 
-on:
-  schedule:
-    - cron: '*/10 * * * *'
-  workflow_dispatch:
+TELEGRAM_TOKEN = "9292541601:AAGRF-tSPl5DJVYw2lKdQPRZ7J6AYRH8580"
+CHAT_ID = "8855011223"
+LAST_UPDATE_ID = 0
 
-jobs:
-  run-bot:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - run: pip install -r requirements.txt
-      - run: python bot.py
-        env:
-          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-          CHAT_ID: ${{ secrets.CHAT_ID }}
+def send(msg):
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    try:
+        requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"}, timeout=10)
+    except Exception as e:
+        print("Send Error:", e)
+
+def get_price_data():
+    url = "https://query1.finance.yahoo.com/v8/finance/chart/GC=F?range=1mo&interval=1h"
+    headers = {"User-Agent": "Mozilla/5.0"}
+    r = requests.get(url, headers=headers, timeout=20).json()
+    res = r['chart']['result'][0]
+    closes = res['indicators']['quote'][0]['close']
+    closes = [c for c in closes if c is not None]
+    return closes
+
+def get_support_resistance(closes):
+    last_50 = closes[-50:]
+    swing_high = max(last_50)
+    swing_low = min(last_50)
+    last_48 = closes[-48:]
+    day_high = max(last_48)
+    day_low = min(last_48)
+    price = closes[-1]
+    res_round = ((int(price // 10) + 1) * 10)
+    sup_round = (int(price // 10) * 10)
+    res_options = [swing_high, day_high, float(res_round)]
+    sup_options = [swing_low, day_low, float(sup_round)]
+    res_above = [x for x in res_options if x > price]
+    sup_below = [x for x in sup_options if x < price]
+    res = min(res_above) if res_above else max(res_options)
+    sup = max(sup_below) if sup_below else min(sup_options)
+    return sup, res, swing_low, swing_high, day_low, day_high
+
+def get_signal_text():
+    lagos = pytz.timezone("Africa/Lagos")
+    now = datetime.now(lagos)
+    time_str = now.strftime('%H:%M')
+    closes = get_price_data()
+    price = closes[-1]
+    def ema(data, n):
+        k = 2/(n+1)
+        e = data[0]
+        for p in data[1:]:
+            e = p*k + e*(1-k)
+        return e
+    ema50 = ema(closes[-60:], 50)
+    ema200 = ema(closes[-200:], 200)
+    gains = []
+    losses = []
+    for i in range(1, 15):
+        d = closes[-15+i] - closes[-15+i-1]
+        gains.append(max(d, 0))
+        losses.append(max(-d, 0))
+    avg_g = sum(gains)/14
+    avg_l = sum(losses)/14
+    rsi = 100 - (100/(1 + (avg_g/avg_l if avg_l != 0 else 100)))
+    sup, res, _, _, day_low, day_high = get_support_resistance(closes)
+    buy_entry = res + 1
+    buy_sl = buy_entry - 20
+    buy_tp1 = buy_entry + 30
+    buy_tp2 = buy_entry + 40
+    sell_entry = sup - 1
+    sell_sl = sell_entry + 20
+    sell_tp1 = sell_entry - 30
+    sell_tp2 = sell_entry - 40
+    if price > ema50 > ema200 and 50 < rsi < 70 and price >= res - 2:
+        return f"🚨 *GOLD BUY*\n\nPrice: {price:.2f}\nEntry: {price:.2f}\nSL: {price-20:.2f}\nTP1: {price+30:.2f}\nTP2: {price+40:.2f}\nSupport: {sup:.2f} | Resistance: {res:.2f}\nRSI: {rsi:.1f} | Time: {time_str} Lagos"
+    elif price < ema50 < ema200 and 30 < rsi < 50 and price <= sup + 2:
+        return f"🚨 *GOLD SELL*\n\nPrice: {price:.2f}\nEntry: {price:.2f}\nSL: {price+20:.2f}\nTP1: {price-30:.2f}\nTP2: {price-40:.2f}\nSupport: {sup:.2f} | Resistance: {res:.2f}\nRSI: {rsi:.1f} | Time: {time_str} Lagos"
+    else:
+        return f"⏳ *WAIT - No perfect setup*\n\nPrice: {price:.2f}\nSupport: {sup:.2f} | Resistance: {res:.2f}\nEMA50: {ema50:.2f} | EMA200: {ema200:.2f}\nRSI: {rsi:.1f}\nDay High: {day_high:.2f} | Day Low: {day_low:.2f}\nTime: {time_str} Lagos\n\n📋 *IF BUY BREAKS:*\nEntry: {buy_entry:.2f}\nSL: {buy_sl:.2f}\nTP1: {buy_tp1:.2f}\nTP2: {buy_tp2:.2f}\n\n📋 *IF SELL BREAKS:*\nEntry: {sell_entry:.2f}\nSL: {sell_sl:.2f}\nTP1: {sell_tp1:.2f}\nTP2: {sell_tp2:.2f}"
+
+def check():
+    lagos = pytz.timezone("Africa/Lagos")
+    now = datetime.now(lagos)
+    if now.hour < 8 or now.hour >= 21:
+        print(f"Sleep time {now.strftime('%H:%M')} - not sending")
+        return
+    try:
+        send(get_signal_text())
+    except Exception as e:
+        print("Error:", e)
+        send(f"⚠️ *BOT ERROR*\n{e}")
+
+def handle_messages():
+    global LAST_UPDATE_ID
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates?offset={LAST_UPDATE_ID+1}&timeout=5"
+        r = requests.get(url, timeout=10).json()
+        if not r.get("ok"):
+            return
+        for upd in r.get("result", []):
+            LAST_UPDATE_ID = upd["update_id"]
+            msg = upd.get("message", {})
+            text = msg.get("text", "").lower().strip()
+            if not text:
+                continue
+            lagos = pytz.timezone("Africa/Lagos")
+            now = datetime.now(lagos).strftime('%H:%M')
+            if text in ["hi", "hello", "hey", "yo", "hi bot"]:
+                send(f"👋 Hi! I'm alive and watching Gold for you.\nTime: {now} Lagos\nSend *signal* for live signal, *price* for price, *help* for all commands.")
+            elif text in ["/start", "start", "are you alive", "are you there"]:
+                send(f"✅ *YES I'M ALIVE!*\nI'm checking Gold every 10 mins.\nTime: {now} Lagos\nSend *signal* or *price* or *help*")
+            elif text in ["signal", "give me signal", "trade", "any signal", "signal pls", "signal please"]:
+                send("🔍 Checking Gold right now for you...")
+                try:
+                    send(get_signal_text())
+                except Exception as e:
+                    send(f"⚠️ Can't get signal now: {e}")
+            elif text in ["price", "gold", "price now", "live price"]:
+                try:
+                    closes = get_price_data()
+                    price = closes[-1]
+                    sup, res, _, _, day_low, day_high = get_support_resistance(closes)
+                    buy_entry = res + 1
+                    buy_sl = buy_entry - 20
+                    buy_tp1 = buy_entry + 30
+                    buy_tp2 = buy_entry + 40
+                    sell_entry = sup - 1
+                    sell_sl = sell_entry + 20
+                    sell_tp1 = sell_entry - 30
+                    sell_tp2 = sell_entry - 40
+                    send(f"💰 *LIVE GOLD PRICE*\n\nPrice: {price:.2f}\nSupport: {sup:.2f}\nResistance: {res:.2f}\nDay High: {day_high:.2f} | Day Low: {day_low:.2f}\nTime: {now} Lagos\n\n📋 *IF BUY BREAKS:*\nEntry: {buy_entry:.2f}\nSL: {buy_sl:.2f}\nTP1: {buy_tp1:.2f}\nTP2: {buy_tp2:.2f}\n\n📋 *IF SELL BREAKS:*\nEntry: {sell_entry:.2f}\nSL: {sell_sl:.2f}\nTP1: {sell_tp1:.2f}\nTP2: {sell_tp2:.2f}")
+                except Exception as e:
+                    send(f"⚠️ Can't get price now: {e}")
+            elif text in ["status", "how are you", "are you working"]:
+                send(f"🟢 *STATUS: WORKING*\nI'm running, checking every 10 mins.\nTime: {now} Lagos")
+            elif text in ["help", "/help", "commands", "what can you do"]:
+                send(f"🤖 *WHAT I CAN DO*\n\nSay:\n- *hi* - Say hello\n- *signal* - Get live BUY / SELL / WAIT now + Entry + SL + TP1 + TP2\n- *price* - Live Gold price + Entry + SL + TP1 + TP2\n- *status* - Check if I'm alive\n- *help* - Show this list\n\nI also auto-send every 10 mins:\n- ⏳ WAIT + Entry + SL + TP1 + TP2\n- 🚨 BUY / SELL + Entry + SL + TP1 + TP2")
+            elif text in ["thanks", "thank you", "tnx"]:
+                send(f"😊 You're welcome! Good luck trading.\nTime: {now} Lagos")
+            elif text in ["bye", "goodnight", "good night"]:
+                send(f"👋 Goodnight! I'll keep watching Gold for you while you sleep.\nTime: {now} Lagos")
+            else:
+                send(f"🤖 I heard you: *{text}*\nSend *signal* for live signal, or *help* to see what I can do.\nTime: {now} Lagos")
+    except Exception as e:
+        print("Handle Msg Error:", e)
+
+send("✅ *MY GOLD BOT STARTED*\nSay *hi*, *signal*, *price*, *status*, *help*\n+ I send WAIT / BUY / SELL every 10 mins")
+
+counter = 0
+while True:
+    handle_messages()
+    counter += 1
+    if counter >= 60:
+        check()
+        counter = 0
+    time.sleep(10)
